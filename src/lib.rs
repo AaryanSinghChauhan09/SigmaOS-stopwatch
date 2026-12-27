@@ -1,445 +1,302 @@
-//! stopwatch — SigmaOS stopwatch component
+//! stopwatch — stopwatch timer engine for SigmaOS.
 //!
-//! Part of the SigmaOS multi-repository component ecosystem. This crate
-//! declares its interface in `COMPONENT.toml` (`provides` / `depends_on`).
+//! Pure state machine over `SystemTime`: start/stop/lap/reset with
+//! monotonic-safe elapsed accumulation. Laps record cumulative
+//! elapsed marks; per-lap deltas are derived at display time.
+//!
+//! Inspired by GNOME Clocks' stopwatch; clean-room implementation.
+//! Fully testable — all methods take `now` explicitly.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
-/// Errors raised by this component.
-#[derive(Debug, thiserror::Error)]
-pub enum ComponentError {
-    /// The requested operation is not supported by this component yet.
-    #[error("unsupported operation: {0}")]
-    Unsupported(&'static str),
-    /// A component with this name is already registered.
-    #[error("duplicate component: {0}")]
-    Duplicate(String),
-    /// A declared dependency is not present in the registry.
-    #[error("missing dependency '{dep}' required by '{component}'")]
-    MissingDependency {
-        /// The component that declared the dependency.
-        component: String,
-        /// The dependency name that could not be resolved.
-        dep: String,
-    },
-    /// The declared dependencies form a cycle and cannot be ordered.
-    #[error("dependency cycle detected involving '{0}'")]
-    DependencyCycle(String),
-    /// The named component is not registered.
-    #[error("unknown component: {0}")]
-    UnknownComponent(String),
+use std::time::{Duration, SystemTime};
+
+/// Stopwatch state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopwatch {
+    /// Accumulated elapsed while not running (excludes current run).
+    base: Duration,
+    /// When the current run started, if running.
+    running_since: Option<SystemTime>,
+    /// Cumulative-elapsed marks at each lap.
+    marks: Vec<Duration>,
 }
 
-/// Result alias for component operations.
-pub type ComponentResult<T> = Result<T, ComponentError>;
-
-/// The lifecycle contract every SigmaOS component fulfils.
-///
-/// Depending on this trait (rather than a concrete type) is what lets the hub
-/// and other components treat any component polymorphically — interface
-/// segregation + dependency inversion in one place.
-pub trait ComponentLifecycle {
-    /// Initialise the component. Returns `Ok(())` once ready.
-    fn init(&mut self) -> ComponentResult<()>;
-    /// Run the component's primary operation.
-    fn run(&self) -> ComponentResult<()>;
-    /// Release resources. Must be idempotent and safe to call when not ready.
-    fn shutdown(&mut self) -> ComponentResult<()>;
-    /// Whether the component has completed [`ComponentLifecycle::init`].
-    fn is_ready(&self) -> bool;
+impl Default for Stopwatch {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
-/// A handle to an initialised component instance.
-#[derive(Debug, Default, Clone)]
-pub struct Component {
-    initialised: bool,
-}
-
-impl Component {
-    /// Create a new, uninitialised component handle.
+impl Stopwatch {
+    /// Fresh stopped stopwatch at zero.
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            base: Duration::ZERO,
+            running_since: None,
+            marks: Vec::new(),
+        }
+    }
+
+    /// Whether the clock is currently running.
+    pub fn is_running(&self) -> bool {
+        self.running_since.is_some()
+    }
+
+    /// Current elapsed time at `now` (saturating; immune to clock
+    /// going backwards via `duration_since` fallback).
+    pub fn elapsed(&self, now: SystemTime) -> Duration {
+        self.base
+            + self
+                .running_since
+                .and_then(|t| now.duration_since(t).ok())
+                .unwrap_or(Duration::ZERO)
+    }
+
+    /// Start the clock. No-op if already running.
+    pub fn start(&mut self, now: SystemTime) {
+        if self.running_since.is_none() {
+            self.running_since = Some(now);
+        }
+    }
+
+    /// Stop the clock, folding the current run into `base`.
+    /// Returns elapsed at stop. No-op if already stopped.
+    pub fn stop(&mut self, now: SystemTime) -> Duration {
+        if let Some(t) = self.running_since.take() {
+            self.base += now.duration_since(t).unwrap_or(Duration::ZERO);
+        }
+        self.base
+    }
+
+    /// Toggle running state; returns true if now running.
+    pub fn toggle(&mut self, now: SystemTime) -> bool {
+        if self.is_running() {
+            self.stop(now);
+            false
+        } else {
+            self.start(now);
+            true
+        }
+    }
+
+    /// Record a lap mark at current elapsed. Returns the lap's own
+    /// duration (delta from previous mark or start). Works while
+    /// running or stopped; returns `None` for a zero-length first
+    /// instant? No — always returns the lap delta.
+    pub fn lap(&mut self, now: SystemTime) -> Duration {
+        let total = self.elapsed(now);
+        let prev = self.marks.last().copied().unwrap_or(Duration::ZERO);
+        self.marks.push(total);
+        total.saturating_sub(prev)
+    }
+
+    /// Lap count.
+    pub fn lap_count(&self) -> usize {
+        self.marks.len()
+    }
+
+    /// All lap deltas in order (oldest first).
+    pub fn lap_deltas(&self) -> Vec<Duration> {
+        let mut out = Vec::with_capacity(self.marks.len());
+        let mut prev = Duration::ZERO;
+        for m in &self.marks {
+            out.push(m.saturating_sub(prev));
+            prev = *m;
+        }
+        out
+    }
+
+    /// Fastest lap delta, if any.
+    pub fn best_lap(&self) -> Option<Duration> {
+        self.lap_deltas().into_iter().min()
+    }
+
+    /// Slowest lap delta, if any.
+    pub fn worst_lap(&self) -> Option<Duration> {
+        self.lap_deltas().into_iter().max()
+    }
+
+    /// Reset to zero, stopped, laps cleared.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Serialize to the CLI's flat state representation.
+    ///
+    /// `now` is used to fold a running clock's current segment into
+    /// the reported elapsed so callers can persist a stable snapshot.
+    pub fn to_fields(&self, now: SystemTime) -> (bool, u64, u64, Vec<u64>) {
+        (
+            self.is_running(),
+            self.elapsed(now).as_millis() as u64,
+            epoch_secs(now),
+            self.marks.iter().map(|d| d.as_millis() as u64).collect(),
+        )
+    }
+
+    /// Rebuild from persisted fields.
+    ///
+    /// `elapsed_ms`/`saved_epoch` describe total elapsed (ms) at the
+    /// moment the state file was written; if `running`, the clock
+    /// resumes counting from `saved_epoch` so elapsed(now) =
+    /// elapsed_ms + (now − saved_epoch).
+    pub fn from_fields(running: bool, elapsed_ms: u64, saved_epoch: u64, marks: &[u64]) -> Self {
+        let saved_at = SystemTime::UNIX_EPOCH + Duration::from_secs(saved_epoch);
+        Self {
+            base: Duration::from_millis(elapsed_ms),
+            running_since: if running { Some(saved_at) } else { None },
+            marks: marks.iter().map(|s| Duration::from_millis(*s)).collect(),
+        }
     }
 }
 
-impl ComponentLifecycle for Component {
-    fn init(&mut self) -> ComponentResult<()> {
-        self.initialised = true;
-        Ok(())
-    }
-
-    fn run(&self) -> ComponentResult<()> {
-        if !self.initialised {
-            return Err(ComponentError::Unsupported("not initialised"));
-        }
-        Ok(())
-    }
-
-    fn shutdown(&mut self) -> ComponentResult<()> {
-        self.initialised = false;
-        Ok(())
-    }
-
-    fn is_ready(&self) -> bool {
-        self.initialised
-    }
+/// Seconds since UNIX epoch (0 on pre-epoch times).
+pub fn epoch_secs(t: SystemTime) -> u64 {
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
-/// Owns a set of [`ComponentLifecycle`] implementations and drives them in
-/// dependency order.
-///
-/// The registry only ever sees trait objects (`Box<dyn ComponentLifecycle>`),
-/// so any component — including components from other repositories — can be
-/// composed without the registry knowing their concrete types (dependency
-/// inversion). `init_all` topologically sorts by declared dependencies and
-/// `shutdown_all` tears down in reverse order; both fail fast on missing
-/// dependencies or cycles rather than booting a half-wired system.
-#[derive(Default)]
-pub struct ComponentRegistry {
-    /// name -> component instance
-    components: std::collections::BTreeMap<String, Box<dyn ComponentLifecycle>>,
-    /// name -> names this component declared it depends on
-    dependencies: std::collections::BTreeMap<String, Vec<String>>,
+/// `HH:MM:SS.cs` formatter (centiseconds).
+pub fn fmt_hms_cs(d: Duration) -> String {
+    let cs = d.as_millis() / 10;
+    let s = cs / 100;
+    format!(
+        "{:02}:{:02}:{:02}.{:02}",
+        s / 3600,
+        (s / 60) % 60,
+        s % 60,
+        cs % 100
+    )
 }
 
-impl ComponentRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Register `component` under `name`.
-    ///
-    /// `depends_on` lists the *names* of other components that must be
-    /// initialised first. Dependencies may be registered after this call —
-    /// ordering is resolved lazily by [`ComponentRegistry::init_all`].
-    pub fn register(
-        &mut self,
-        name: impl Into<String>,
-        depends_on: &[&str],
-        component: impl ComponentLifecycle + 'static,
-    ) -> ComponentResult<()> {
-        let name = name.into();
-        if self.components.contains_key(&name) {
-            return Err(ComponentError::Duplicate(name));
-        }
-        self.dependencies.insert(
-            name.clone(),
-            depends_on.iter().map(|d| (*d).to_string()).collect(),
-        );
-        self.components.insert(name, Box::new(component));
-        Ok(())
-    }
-
-    /// Borrow a registered component by name.
-    pub fn get(&self, name: &str) -> Option<&dyn ComponentLifecycle> {
-        self.components.get(name).map(|c| c.as_ref())
-    }
-
-    /// Number of registered components.
-    pub fn len(&self) -> usize {
-        self.components.len()
-    }
-
-    /// Whether the registry is empty.
-    pub fn is_empty(&self) -> bool {
-        self.components.is_empty()
-    }
-
-    /// Compute dependency-safe init order via DFS with cycle detection.
-    fn init_order(&self) -> ComponentResult<Vec<String>> {
-        let mut order = Vec::with_capacity(self.components.len());
-        let mut state: std::collections::BTreeMap<&str, u8> =
-            std::collections::BTreeMap::new(); // 0=unvisited 1=in-stack 2=done
-
-        fn visit<'a>(
-            name: &'a str,
-            deps: &'a std::collections::BTreeMap<String, Vec<String>>,
-            state: &mut std::collections::BTreeMap<&'a str, u8>,
-            order: &mut Vec<String>,
-        ) -> ComponentResult<()> {
-            match state.get(name).copied().unwrap_or(0) {
-                2 => return Ok(()),
-                1 => return Err(ComponentError::DependencyCycle(name.to_string())),
-                _ => {}
-            }
-            state.insert(name, 1);
-            if let Some(list) = deps.get(name) {
-                for dep in list {
-                    if !deps.contains_key(dep) {
-                        return Err(ComponentError::MissingDependency {
-                            component: name.to_string(),
-                            dep: dep.clone(),
-                        });
-                    }
-                    visit(dep, deps, state, order)?;
-                }
-            }
-            state.insert(name, 2);
-            order.push(name.to_string());
-            Ok(())
-        }
-
-        for name in self.components.keys() {
-            visit(name, &self.dependencies, &mut state, &mut order)?;
-        }
-        Ok(order)
-    }
-
-    /// Initialise every component in dependency order.
-    ///
-    /// Fails fast: if any component fails to init, already-initialised
-    /// components are shut down (reverse order) before the error returns,
-    /// so the registry never reports a half-ready fleet.
-    pub fn init_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut done = 0usize;
-        for name in &order {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.init() {
-                    // Roll back what we started, newest first.
-                    for prev in order[..done].iter().rev() {
-                        if let Some(p) = self.components.get_mut(prev) {
-                            let _ = p.shutdown();
-                        }
-                    }
-                    return Err(e);
-                }
-                done += 1;
-            }
-        }
-        Ok(())
-    }
-
-    /// Shut down every component in reverse dependency order.
-    ///
-    /// Individual shutdown failures are collected and reported as
-    /// [`ComponentError::Unsupported`]; shutdown is best-effort because a
-    /// component may already be partially torn down.
-    pub fn shutdown_all(&mut self) -> ComponentResult<()> {
-        let order = self.init_order()?;
-        let mut first_err = None;
-        for name in order.iter().rev() {
-            if let Some(c) = self.components.get_mut(name) {
-                if let Err(e) = c.shutdown() {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
-            }
-        }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
-        }
-    }
+/// `MM:SS.cs` formatter (no hours).
+pub fn fmt_ms_cs(d: Duration) -> String {
+    let cs = d.as_millis() / 10;
+    let s = cs / 100;
+    format!("{:02}:{:02}.{:02}", (s / 60) % 60, s % 60, cs % 100)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    // Arrange-Act-Assert
-    #[test]
-    fn init_marks_component_ready() {
-        // Arrange
-        let mut c = Component::new();
-        assert!(!c.is_ready());
-
-        // Act
-        c.init().unwrap();
-
-        // Assert
-        assert!(c.is_ready());
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000 + secs)
     }
 
     #[test]
-    fn run_requires_init() {
-        // Arrange
-        let c = Component::new();
-
-        // Act
-        let res = c.run();
-
-        // Assert
-        assert!(res.is_err());
+    fn start_stop_accumulates() {
+        let mut sw = Stopwatch::new();
+        assert_eq!(sw.elapsed(at(0)), Duration::ZERO);
+        sw.start(at(10));
+        assert!(sw.is_running());
+        assert_eq!(sw.elapsed(at(15)), Duration::from_secs(5));
+        let stopped = sw.stop(at(20));
+        assert_eq!(stopped, Duration::from_secs(10));
+        assert!(!sw.is_running());
+        // Stopped clock freezes.
+        assert_eq!(sw.elapsed(at(100)), Duration::from_secs(10));
     }
 
     #[test]
-    fn shutdown_resets_readiness() {
-        // Arrange
-        let mut c = Component::new();
-        c.init().unwrap();
-        assert!(c.is_ready());
-
-        // Act
-        c.shutdown().unwrap();
-
-        // Assert
-        assert!(!c.is_ready());
-        assert!(c.run().is_err());
-    }
-
-    // Polymorphism: any ComponentLifecycle can be driven through the trait.
-    #[test]
-    fn lifecycle_works_through_trait_object() {
-        // Arrange
-        let mut c: Box<dyn ComponentLifecycle> = Box::new(Component::new());
-
-        // Act + Assert
-        assert!(!c.is_ready());
-        c.init().unwrap();
-        assert!(c.is_ready());
-        c.run().unwrap();
-        c.shutdown().unwrap();
-        assert!(!c.is_ready());
-    }
-
-    // ── ComponentRegistry ────────────────────────────────────────────────────
-
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    /// Test double that records lifecycle calls into a shared log.
-    struct RecordingComponent {
-        log: Rc<RefCell<Vec<String>>>,
-        tag: &'static str,
-        fail_init: bool,
-    }
-
-    impl RecordingComponent {
-        fn new(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: false }
-        }
-        fn failing(tag: &'static str, log: &Rc<RefCell<Vec<String>>>) -> Self {
-            Self { log: log.clone(), tag, fail_init: true }
-        }
-    }
-
-    impl ComponentLifecycle for RecordingComponent {
-        fn init(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("init:{}", self.tag));
-            if self.fail_init {
-                return Err(ComponentError::Unsupported("forced init failure"));
-            }
-            Ok(())
-        }
-        fn run(&self) -> ComponentResult<()> {
-            Ok(())
-        }
-        fn shutdown(&mut self) -> ComponentResult<()> {
-            self.log.borrow_mut().push(format!("shutdown:{}", self.tag));
-            Ok(())
-        }
-        fn is_ready(&self) -> bool {
-            true
-        }
+    fn restart_adds_to_base() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(0));
+        sw.stop(at(10));
+        sw.start(at(20));
+        assert_eq!(sw.elapsed(at(25)), Duration::from_secs(15));
+        sw.stop(at(30));
+        assert_eq!(sw.elapsed(at(999)), Duration::from_secs(20));
     }
 
     #[test]
-    fn registry_inits_in_dependency_order() {
-        // Arrange — consumer registered BEFORE its dependency to prove
-        // ordering comes from declarations, not registration sequence.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("consumer", &["provider"], RecordingComponent::new("consumer", &log)).unwrap();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
+    fn double_start_is_noop() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(0));
+        sw.start(at(5)); // ignored
+        assert_eq!(sw.elapsed(at(10)), Duration::from_secs(10));
+    }
 
-        // Act
-        reg.init_all().unwrap();
+    #[test]
+    fn laps_record_deltas() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(0));
+        let l1 = sw.lap(at(10)); // total 10, delta 10
+        let l2 = sw.lap(at(25)); // total 25, delta 15
+        assert_eq!(l1, Duration::from_secs(10));
+        assert_eq!(l2, Duration::from_secs(15));
+        assert_eq!(sw.lap_count(), 2);
+        assert_eq!(sw.best_lap(), Some(Duration::from_secs(10)));
+        assert_eq!(sw.worst_lap(), Some(Duration::from_secs(15)));
+    }
 
-        // Assert
+    #[test]
+    fn lap_while_stopped_uses_frozen_elapsed() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(0));
+        sw.stop(at(10));
+        let d = sw.lap(at(999)); // elapsed still 10
+        assert_eq!(d, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn reset_clears_everything() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(0));
+        sw.lap(at(5));
+        sw.reset();
+        assert!(!sw.is_running());
+        assert_eq!(sw.elapsed(at(100)), Duration::ZERO);
+        assert_eq!(sw.lap_count(), 0);
+    }
+
+    #[test]
+    fn clock_rollback_safe() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(100));
+        // now < running_since → duration_since errs → 0 elapsed
+        assert_eq!(sw.elapsed(at(50)), Duration::ZERO);
+    }
+
+    #[test]
+    fn formatters() {
+        assert_eq!(fmt_ms_cs(Duration::from_millis(61_250)), "01:01.25");
+        assert_eq!(fmt_hms_cs(Duration::from_secs(3723)), "01:02:03.00");
+    }
+
+    #[test]
+    fn roundtrip_fields() {
+        let mut sw = Stopwatch::new();
+        sw.base = Duration::from_secs(42);
+        sw.marks = vec![Duration::from_millis(10_000), Duration::from_millis(30_000)];
+        let t = at(500);
+        let (run, elapsed, saved, marks) = sw.to_fields(t);
+        assert!(!run);
+        assert_eq!(elapsed, 42_000);
+        assert_eq!(saved, epoch_secs(t));
+        assert_eq!(marks, vec![10_000, 30_000]);
+        let sw2 = Stopwatch::from_fields(run, elapsed, saved, &marks);
+        assert_eq!(sw2.elapsed(at(600)), Duration::from_secs(42));
         assert_eq!(
-            *log.borrow(),
-            vec!["init:provider".to_string(), "init:consumer".to_string()]
+            sw2.lap_deltas(),
+            vec![Duration::from_secs(10), Duration::from_secs(20)]
         );
     }
 
     #[test]
-    fn registry_shutdown_runs_in_reverse_order() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("a", &[], RecordingComponent::new("a", &log)).unwrap();
-        reg.register("b", &["a"], RecordingComponent::new("b", &log)).unwrap();
-        reg.init_all().unwrap();
-        log.borrow_mut().clear();
-
-        // Act
-        reg.shutdown_all().unwrap();
-
-        // Assert — b depends on a, so b shuts down first
-        assert_eq!(
-            *log.borrow(),
-            vec!["shutdown:b".to_string(), "shutdown:a".to_string()]
-        );
-    }
-
-    #[test]
-    fn registry_rejects_missing_dependency() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("app", &["ghost"], RecordingComponent::new("app", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::MissingDependency { .. })));
-    }
-
-    #[test]
-    fn registry_rejects_dependency_cycle() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("x", &["y"], RecordingComponent::new("x", &log)).unwrap();
-        reg.register("y", &["x"], RecordingComponent::new("y", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::DependencyCycle(_))));
-    }
-
-    #[test]
-    fn registry_rejects_duplicate_names() {
-        // Arrange
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("dup", &[], RecordingComponent::new("dup", &log)).unwrap();
-
-        // Act
-        let res = reg.register("dup", &[], RecordingComponent::new("dup2", &log));
-
-        // Assert
-        assert!(matches!(res, Err(ComponentError::Duplicate(_))));
-    }
-
-    #[test]
-    fn registry_rolls_back_partial_init_on_failure() {
-        // Arrange — provider inits fine, consumer fails: provider must be
-        // shut down so the fleet is not left half-ready.
-        let log = Rc::new(RefCell::new(Vec::new()));
-        let mut reg = ComponentRegistry::new();
-        reg.register("provider", &[], RecordingComponent::new("provider", &log)).unwrap();
-        reg.register("consumer", &["provider"], RecordingComponent::failing("consumer", &log)).unwrap();
-
-        // Act
-        let res = reg.init_all();
-
-        // Assert
-        assert!(res.is_err());
-        assert_eq!(
-            *log.borrow(),
-            vec![
-                "init:provider".to_string(),
-                "init:consumer".to_string(),
-                "shutdown:provider".to_string(),
-            ]
-        );
+    fn running_roundtrip_resumes() {
+        let mut sw = Stopwatch::new();
+        sw.start(at(100));
+        let t = at(110); // 10s in
+        let (run, elapsed, saved, marks) = sw.to_fields(t);
+        assert!(run);
+        assert_eq!(elapsed, 10_000);
+        let sw2 = Stopwatch::from_fields(run, elapsed, saved, &marks);
+        // 5s after save → 15s total
+        assert_eq!(sw2.elapsed(at(115)), Duration::from_secs(15));
+        assert!(sw2.is_running());
     }
 }

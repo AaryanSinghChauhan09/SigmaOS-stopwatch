@@ -1,17 +1,17 @@
 [component]
-name = "stopwatch"
+name = "SigmaOS-stopwatch"
 tier = 2
-stability = "scaffold"
+stability = "beta"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "SigmaOS stopwatch component"
-upstream = []
+description = "Stopwatch — start/stop/lap/reset with persisted state and JSON output"
+upstream = ["GNOME Clocks — inspiration; clean-room implementation"]
 
 [contract]
-provides = ["component"]
+provides = ["sigmaos-stopwatch", "stopwatch"]
 depends_on = []
 
 [maturity]
-status = "Scaffold"
-test_evidence = "Compiles and passes AAA unit tests"
-next_milestone = "Hardware and runtime integration"
+status = "Beta"
+test_evidence = "18 tests (10 unit + 8 CLI); live-verified cross-process persistence + laps; clippy -D warnings clean"
+next_milestone = "SIGINT handling in run, lap CSV export, named stopwatches"
