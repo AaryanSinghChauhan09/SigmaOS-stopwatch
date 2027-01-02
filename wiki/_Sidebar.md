@@ -1,6 +1,7 @@
 ## SigmaOS-stopwatch
 
 - [Home](Home.md)
+- [Development-Plan](Development-Plan.md) — SigmaOS-stopwatch — Development Plan
 - [stopwatch_Wiki](stopwatch_Wiki.md) — SigmaOS-stopwatch Component Wiki
 
 ## Fleet
