@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 //! sigmaos-stopwatch — stopwatch CLI.
 
 use std::io::Write;
